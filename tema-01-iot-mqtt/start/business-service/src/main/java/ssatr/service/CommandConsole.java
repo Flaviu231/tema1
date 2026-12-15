@@ -2,15 +2,8 @@ package ssatr.service;
 
 import java.util.Scanner;
 
-/**
- * Consola operatorului: citește comenzi de la tastatură.
- *
- *   show                               afișează dashboard-ul
- *   <deviceId> <COMANDA> [parametru]   trimite o comandă unui device, de exemplu
- *                                      device-1 SET_INTERVAL 1000
- *   help                               afișează comenzile
- *   exit                               oprește serviciul
- */
+
+
 public class CommandConsole implements Runnable {
 
     private final MqttConnection mqtt;
@@ -31,11 +24,11 @@ public class CommandConsole implements Runnable {
 
             if (line.isEmpty()) {
                 continue;
-            } else if (line.equals("exit")) {
+            } else if (line.equalsIgnoreCase("exit")) {
                 break;
-            } else if (line.equals("help")) {
+            } else if (line.equalsIgnoreCase("help")) {
                 printHelp();
-            } else if (line.equals("show")) {
+            } else if (line.equalsIgnoreCase("show")) {
                 dashboard.print();
             } else {
                 sendCommand(line);
@@ -44,15 +37,34 @@ public class CommandConsole implements Runnable {
     }
 
     private void sendCommand(String line) {
-        // TODO 6: separați deviceId de restul liniei
-        //   ("device-1 SET_INTERVAL 1000" -> "device-1" și "SET_INTERVAL 1000")
-        //   și publicați comanda pe Config.commandTopic(deviceId).
-        //   Afișați un mesaj de eroare dacă linia nu are formatul corect.
-        System.out.println("(trimiterea comenzilor neimplementată): " + line);
+        String[] parts = line.split("\\s+", 2);
+        if (parts.length < 2 || parts[1].isBlank()) {
+            System.out.println("Format invalid. Exemplu: device-1 SET_INTERVAL 1000");
+            return;
+        }
+        String deviceId = parts[0];
+        String command = parts[1].trim();
+
+
+        if (!deviceId.matches("[A-Za-z0-9_-]+")) {
+            System.out.println("deviceId invalid: " + deviceId);
+            return;
+        }
+
+        mqtt.publish(Config.commandTopic(deviceId), command);
+        System.out.println("Trimis către " + deviceId + ": " + command);
     }
 
     private void printHelp() {
-        System.out.println("Comenzi: show | <deviceId> SET_INTERVAL <ms> | <deviceId> SET_THRESHOLD <valoare>");
-        System.out.println("         <deviceId> RESET | <deviceId> STATUS | help | exit");
+        System.out.println();
+        System.out.println("Comenzi disponibile:");
+        System.out.println("  show");
+        System.out.println("  device-1 SET_INTERVAL 1000");
+        System.out.println("  device-1 SET_THRESHOLD 28");
+        System.out.println("  device-1 RESET");
+        System.out.println("  device-1 STATUS");
+        System.out.println("  help");
+        System.out.println("  exit");
+        System.out.println();
     }
 }
