@@ -10,7 +10,7 @@ public class Config {
 
     public static final String BROKER = "tcp://control.aut.utcluj.ro:11188";
 
-    public static final String STUDENT = "Baciu Flaviu";
+    public static final String STUDENT = "";
 
     private static final String DEVICES = "ssatr/" + STUDENT + "/devices/";
 

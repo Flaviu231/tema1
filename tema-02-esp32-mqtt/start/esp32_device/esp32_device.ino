@@ -1,107 +1,469 @@
-// Device-ul IoT din tema 01, de data aceasta pe un ESP32-C3 Super Mini.
-//
-// Aceeași logică și același protocol ca device-simulator din tema 01, cu trei
-// taskuri FreeRTOS în loc de trei thread-uri Java:
-//
-//   task periodic --(coada de alarme)--> task sporadic
-//        |                                     |
-//        +---- telemetry ---> MQTT <--- alarm -+
-//                              |
-//                          commands --> command_received() --(coada de comenzi)--> task aperiodic ---> status
-//
-// Gata implementate (nu trebuie modificate):
-//   config.h         setările: Wi-Fi, broker, STUDENT, valorile inițiale; DEVICE_ID
-//                    se citește din adresa MAC a plăcii
-//   connection.h/cpp Wi-Fi, ora exactă (SNTP), clientul MQTT, mqtt_publish(), epoch_ms()
-//
-// Așa cum este, schița se conectează la Wi-Fi și la broker și afișează pe
-// Serial comenzile primite. Taskurile le scrieți voi: TODO 0 ... TODO 3.
-// Exemplele de pornire sunt în laboratorul 0 din rt-labs-esp32c3; vezi
-// exemple/README.md din folderul temei.
-//
-// Placa: ESP32C3 Dev Module, USB CDC On Boot: Enabled. Serial Monitor: 115200 baud.
-
 #include "config.h"
 #include "connection.h"
 
-// Temperatura cipului, în °C, de la senzorul intern al ESP32-C3.
-// Este temperatura siliciului, nu a camerei: imediat după pornirea Wi-Fi-ului
-// poate fi în jur de 50 °C, apoi scade în câteva minute spre 35-40 °C.
-// Rezoluția este de aproximativ 1 °C. Ca să provocați alarme, puneți pragul
-// cu SET_THRESHOLD cu un grad sub valoarea citită.
+#include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdint.h>
+
+// CONFIGURARE TASKURI SI COZI
+
+#define ALARM_QUEUE_LENGTH 10
+#define COMMAND_QUEUE_LENGTH 10
+
+// Evenimentul transmis de taskul periodic catre cel sporadic.
+struct AlarmEvent {
+    float temperature;
+    float threshold;
+};
+
+// Elementul transmis de clientul MQTT catre taskul aperiodic.
+struct CommandEvent {
+    char text[COMMAND_MAX_LEN];
+};
+
+
+QueueHandle_t alarmQueue = NULL;
+QueueHandle_t commandQueue = NULL;
+
+
+volatile uint32_t currentPeriodMs = PERIOD_MS_INITIAL;
+volatile float currentThreshold = THRESHOLD_INITIAL;
+
+
+
 float read_temperature(void) {
     return temperatureRead();
 }
 
-// TODO 1: TASK PERIODIC, cu perioada T (inițial PERIOD_MS_INITIAL).
-//   Fiecare job:
-//   - citește temperatura: read_temperature()
-//   - publică telemetria: mqtt_publish("telemetry", "deviceId;timestamp;temperatura")
-//     (timestamp = epoch_ms(), tipărit cu %lld; temperatura cu "%.2f")
-//   - dacă temperatura depășește pragul (inițial THRESHOLD_INITIAL), pune
-//     un eveniment în coada de alarme, fără să se blocheze (timeout 0).
-//     Taskul periodic NU tratează alarma: o tratează taskul sporadic.
-//   Eliberările respectă grila r_k = r_0 + kT: folosiți așteptare absolută
-//   (xTaskDelayUntil), nu relativă (delay, vTaskDelay), ca să nu apară derivă.
-//   Perioada și pragul se schimbă prin comenzi (taskul aperiodic), deci sunt
-//   variabile globale volatile, citite la fiecare job.
 
-// TODO 2: TASK SPORADIC, tratează alarmele de temperatură.
-//   - așteaptă un eveniment din coada de alarme
-//   - dacă de la ultima alarmă publicată au trecut mai puțin de
-//     MIN_INTERARRIVAL_MS, respinge evenimentul (afișați un mesaj pe Serial)
-//   - altfel publică: mqtt_publish("alarm", "deviceId;timestamp;temperatura;prag")
-//   Pentru intervale folosiți un timp monoton, millis(), nu epoch_ms().
 
-// TODO 3: TASK APERIODIC, execută comenzile primite de la business service.
-//   Comenzile ajung în command_received() (mai jos), care le pune în coada de
-//   comenzi; fiecare comandă eliberează un job al taskului:
-//     SET_INTERVAL <ms>       schimbă perioada T a taskului periodic
-//     SET_THRESHOLD <valoare> schimbă pragul de alarmă
-//     RESET                   readuce perioada și pragul la valorile inițiale
-//     STATUS                  raportează perioada și pragul curente
-//   După fiecare comandă publică o confirmare:
-//     mqtt_publish("status", "deviceId;timestamp;OK SET_INTERVAL 1000")
-//   O comandă necunoscută sau un parametru invalid nu oprește taskul: se
-//   publică "ERROR <motiv>".
+void publish_status(const char* message) {
+    char payload[160];
 
-// Apelată de clientul MQTT pentru fiecare comandă primită (vezi connection.h).
-void command_received(const char* text) {
-    Serial.printf("[mqtt] comandă primită: %s\n", text);
-    // TODO 3: puneți comanda în coada de comenzi, fără să vă blocați
-    //   (timeout 0). text este valid doar în timpul acestui apel: elementul
-    //   cozii trebuie să conțină textul însuși (de exemplu un struct cu
-    //   char text[COMMAND_MAX_LEN]), nu un pointer.
+    snprintf(
+        payload,
+        sizeof(payload),
+        "%s;%lld;%s",
+        DEVICE_ID,
+        (long long)epoch_ms(),
+        message
+    );
+
+    mqtt_publish("status", payload);
 }
 
-void setup() {
-    Serial.begin(115200);
-    // Fără așteptare la scriere: cu placa la USB, dar fără Serial Monitor deschis,
-    // fiecare Serial.printf() ar aștepta până la 2 s să fie citit și ar întârzia
-    // taskul care scrie. Așa, textul pe care nu-l citește nimeni se pierde.
-    Serial.setTxTimeoutMs(0);
-    uint32_t t = millis();
-    while (!Serial && millis() - t < 3000) delay(10);  // așteptăm Serial Monitor, cel mult 3 s
-    delay(200);
-    Serial.println();
-    Serial.printf("=== tema 02: STUDENT %s, DEVICE_ID %s ===\n", STUDENT, DEVICE_ID);
+// TODO 1 - TASK PERIODIC
 
+void periodic_task(void* parameter) {
+    (void)parameter;
+
+    Serial.println("[periodic] task pornit");
+
+    TickType_t lastWakeTime = xTaskGetTickCount();
+    uint32_t previousPeriod = currentPeriodMs;
+
+    while (true) {
+
+        uint32_t period = currentPeriodMs;
+        float threshold = currentThreshold;
+
+        
+        if (period != previousPeriod) {
+            lastWakeTime = xTaskGetTickCount();
+            previousPeriod = period;
+
+            Serial.printf(
+                "[periodic] perioada noua: %lu ms\n",
+                (unsigned long)period
+            );
+        }
+
+        
+        float temperature = read_temperature();
+
+        
+        char payload[128];
+
+        snprintf(
+            payload,
+            sizeof(payload),
+            "%s;%lld;%.2f",
+            DEVICE_ID,
+            (long long)epoch_ms(),
+            temperature
+        );
+
+        // Publicam telemetria.
+        mqtt_publish("telemetry", payload);
+
+        Serial.printf(
+            "[periodic] temperatura: %.2f C, prag: %.2f C\n",
+            temperature,
+            threshold
+        );
+
+        // Daca temperatura depaseste pragul, trimitem evenimentul
+        // in coada de alarme fara sa asteptam eliberarea cozii.
+        if (temperature > threshold) {
+
+            AlarmEvent event;
+
+            event.temperature = temperature;
+            event.threshold = threshold;
+
+            if (xQueueSend(alarmQueue, &event, 0) != pdPASS) {
+                Serial.println("[periodic] coada de alarme este plina");
+            } else {
+                Serial.println("[periodic] alarma trimisa in coada");
+            }
+        }
+
+        // Asteptare absoluta: mentine grila periodica fara deriva.
+        TickType_t periodTicks = pdMS_TO_TICKS(period);
+
+        if (periodTicks == 0) {
+            periodTicks = 1;
+        }
+
+        xTaskDelayUntil(&lastWakeTime, periodTicks);
+    }
+}
+
+
+// TODO 2 - TASK SPORADIC
+
+void sporadic_task(void* parameter) {
+    (void)parameter;
+
+    Serial.println("[sporadic] task pornit");
+
+    bool hasPublishedAlarm = false;
+    uint32_t lastAlarmTime = 0;
+
+    while (true) {
+
+        AlarmEvent event;
+
+        // Asteptam un eveniment in coada.
+        if (xQueueReceive(alarmQueue, &event, portMAX_DELAY) == pdPASS) {
+
+            uint32_t now = millis();
+
+            // Verificam intervalul minim dintre alarmele publicate.
+            if (hasPublishedAlarm &&
+                (uint32_t)(now - lastAlarmTime) < MIN_INTERARRIVAL_MS) {
+
+                Serial.printf(
+                    "[sporadic] alarma RESPINSA: au trecut doar %lu ms\n",
+                    (unsigned long)(now - lastAlarmTime)
+                );
+
+                continue;
+            }
+
+            // Mesajul de alarma.
+            char payload[128];
+
+            snprintf(
+                payload,
+                sizeof(payload),
+                "%s;%lld;%.2f;%.2f",
+                DEVICE_ID,
+                (long long)epoch_ms(),
+                event.temperature,
+                event.threshold
+            );
+
+            // Publicam alarma.
+            if (mqtt_publish("alarm", payload)) {
+
+                lastAlarmTime = millis();
+                hasPublishedAlarm = true;
+
+                Serial.printf(
+                    "[sporadic] alarma PUBLICATA: temperatura %.2f C, prag %.2f C\n",
+                    event.temperature,
+                    event.threshold
+                );
+
+            } else {
+                Serial.println("[sporadic] publicarea alarmei a esuat");
+            }
+        }
+    }
+}
+
+
+// TODO 3 - PRIMIRE COMENZI
+
+void command_received(const char* text) {
+
+    Serial.printf("[mqtt] comanda primita: %s\n", text);
+
+    CommandEvent event;
+
+    // Copiem textul in structura cozii.
+    strncpy(event.text, text, COMMAND_MAX_LEN - 1);
+    event.text[COMMAND_MAX_LEN - 1] = '\0';
+
+    if (xQueueSend(commandQueue, &event, 0) != pdPASS) {
+        Serial.println("[command] coada de comenzi este plina");
+    }
+}
+
+
+// TODO 3 - TASK APERIODIC
+
+
+void aperiodic_task(void* parameter) {
+    (void)parameter;
+
+    Serial.println("[aperiodic] task pornit");
+
+    while (true) {
+
+        CommandEvent event;
+
+        // Asteptam o comanda.
+        if (xQueueReceive(commandQueue, &event, portMAX_DELAY) == pdPASS) {
+
+            char command[20] = "";
+            char argument[COMMAND_MAX_LEN] = "";
+            char extra;
+
+            int fields = sscanf(
+                event.text,
+                "%19s %63s %c",
+                command,
+                argument,
+                &extra
+            );
+
+         
+
+            if (fields == 2 && strcmp(command, "SET_INTERVAL") == 0) {
+
+                char* end;
+                unsigned long value = strtoul(argument, &end, 10);
+
+                if (end == argument || *end != '\0' ||
+                    value == 0 || value > UINT32_MAX) {
+
+                    publish_status("ERROR invalid interval");
+
+                    Serial.println("[aperiodic] interval invalid");
+
+                } else {
+
+                    currentPeriodMs = (uint32_t)value;
+
+                    char response[100];
+
+                    snprintf(
+                        response,
+                        sizeof(response),
+                        "OK SET_INTERVAL %lu",
+                        value
+                    );
+
+                    publish_status(response);
+
+                    Serial.printf(
+                        "[aperiodic] perioada schimbata la %lu ms\n",
+                        value
+                    );
+                }
+            }
+
+
+            else if (fields == 2 &&
+                     strcmp(command, "SET_THRESHOLD") == 0) {
+
+                char* end;
+                float value = strtof(argument, &end);
+
+                if (end == argument || *end != '\0' || !isfinite(value)) {
+
+                    publish_status("ERROR invalid threshold");
+
+                    Serial.println("[aperiodic] prag invalid");
+
+                } else {
+
+                    currentThreshold = value;
+
+                    char response[100];
+
+                    snprintf(
+                        response,
+                        sizeof(response),
+                        "OK SET_THRESHOLD %.2f",
+                        value
+                    );
+
+                    publish_status(response);
+
+                    Serial.printf(
+                        "[aperiodic] prag schimbat la %.2f C\n",
+                        value
+                    );
+                }
+            }
+
+
+            else if (fields == 1 &&
+         strcmp(command, "RESET") == 0) {
+
+    currentPeriodMs = PERIOD_MS_INITIAL;
+    currentThreshold = THRESHOLD_INITIAL;
+
+    Serial.printf("[DEBUG RESET] prag initial din config: %.2f\n", THRESHOLD_INITIAL);
+    Serial.printf("[DEBUG RESET] prag curent dupa reset: %.2f\n", (float)currentThreshold);
+
+    char mesaj[100];
+
+    snprintf(mesaj, sizeof(mesaj),
+             "OK RESET interval=%lu prag=%.2f",
+             (unsigned long)currentPeriodMs,
+             (float)currentThreshold);
+
+    publish_status(mesaj);
+
+    Serial.println("[aperiodic] valorile initiale au fost restaurate");
+}
+
+
+            else if (fields == 1 &&
+                     strcmp(command, "STATUS") == 0) {
+
+                char response[120];
+
+                snprintf(
+                    response,
+                    sizeof(response),
+                    "OK STATUS interval=%lu threshold=%.2f",
+                    (unsigned long)currentPeriodMs,
+                    (double)currentThreshold
+                );
+
+                publish_status(response);
+
+                Serial.println("[aperiodic] status publicat");
+            }
+
+
+            else {
+
+                publish_status("ERROR unknown command");
+
+                Serial.printf(
+                    "[aperiodic] comanda invalida: %s\n",
+                    event.text
+                );
+            }
+        }
+    }
+}
+
+
+void setup() {
+
+    Serial.begin(115200);
+    
+
+    uint32_t t = millis();
+
+    while (!Serial && millis() - t < 3000) {
+        delay(10);
+    }
+
+    delay(200);
+
+    Serial.println();
+
+    Serial.printf(
+        "=== tema 02: STUDENT %s, DEVICE_ID %s ===\n",
+        STUDENT,
+        DEVICE_ID
+    );
+
+    // Conectare Wi-Fi si sincronizare timp.
     wifi_connect();
     time_sync();
 
-    // TODO 0 (a): creați cele două cozi (xQueueCreate): coada de alarme și
-    //   coada de comenzi. Înainte de mqtt_start(): de acolo încolo pot sosi
-    //   comenzi, iar command_received() le pune în coada de comenzi.
+    alarmQueue = xQueueCreate(
+        ALARM_QUEUE_LENGTH,
+        sizeof(AlarmEvent)
+    );
 
+    commandQueue = xQueueCreate(
+        COMMAND_QUEUE_LENGTH,
+        sizeof(CommandEvent)
+    );
+
+    if (alarmQueue == NULL || commandQueue == NULL) {
+
+        Serial.println("[setup] eroare la crearea cozilor");
+
+        while (true) {
+            delay(1000);
+        }
+    }
+
+    Serial.println("[setup] cozile au fost create");
+
+
+    // Pornim clientul MQTT dupa crearea cozilor.
     mqtt_start();
 
-    // TODO 0 (b): porniți cele trei taskuri (xTaskCreate). După mqtt_start(),
-    //   ca primele mesaje publicate să nu se piardă. Alegeți prioritățile
-    //   între 2 și 19: peste loopTask (1), sub taskurile sistemului pentru
-    //   evenimente și Wi-Fi (20, 23). Stiva, în octeți: cel puțin 4096.
+
+    BaseType_t periodicCreated = xTaskCreate(
+        periodic_task,
+        "PeriodicTask",
+        4096,
+        NULL,
+        3,
+        NULL
+    );
+
+    BaseType_t sporadicCreated = xTaskCreate(
+        sporadic_task,
+        "SporadicTask",
+        4096,
+        NULL,
+        4,
+        NULL
+    );
+
+    BaseType_t aperiodicCreated = xTaskCreate(
+        aperiodic_task,
+        "AperiodicTask",
+        4096,
+        NULL,
+        3,
+        NULL
+    );
+
+    if (periodicCreated != pdPASS ||
+        sporadicCreated != pdPASS ||
+        aperiodicCreated != pdPASS) {
+
+        Serial.println("[setup] eroare la pornirea taskurilor");
+
+        while (true) {
+            delay(1000);
+        }
+    }
+
+    Serial.println("[setup] toate cele trei taskuri au pornit");
 }
 
+
 void loop() {
-    // Totul se face în taskuri: loop() nu are nimic de făcut.
     delay(1000);
 }
